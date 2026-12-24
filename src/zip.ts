@@ -3,12 +3,13 @@ import { inflateRawSync } from "node:zlib";
 export type Entry = { name: string; compressed: boolean; start: number; size: number; length: number };
 export type Zip = { bytes: Buffer; entries: Map<string, Entry>; directory: number; end: number };
 
-const MAX_FILE = 64 << 20; // only the manifest is ever unpacked, and it is a few kilobytes
+const MAX_FILE = 16 << 20; // shortcut: only the manifest and v1 signature lists are unpacked; raise it if a real one is larger
 
 export function readZip(bytes: Buffer): Zip {
   const end = findEnd(bytes);
   const count = bytes.readUInt16LE(end + 10);
   const directory = bytes.readUInt32LE(end + 16);
+  // shortcut: no ZIP64, which only a file with 65,535 entries or 4 GB needs
   if (count === 0xffff || directory === 0xffffffff) throw Error("this tool does not read ZIP64 files");
   if (directory + bytes.readUInt32LE(end + 12) !== end) throw Error("broken zip file: the central directory does not end where the end record starts");
 

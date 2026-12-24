@@ -1,6 +1,6 @@
 // Builds small APKs for the tests: binary XML, zip, and v2/v3 signatures.
 import { execFileSync } from "node:child_process";
-import { createHash, createPublicKey, sign, type KeyObject, createPrivateKey, X509Certificate } from "node:crypto";
+import { constants, createHash, createPublicKey, sign, type KeyObject, createPrivateKey, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,8 +14,10 @@ const sized = (...parts: Buffer[]) => { const body = Buffer.concat(parts); retur
 const IDS: Record<string, number> = {
   name: 0x01010003, permission: 0x01010006, debuggable: 0x0101000f, minSdkVersion: 0x0101020c,
   versionCode: 0x0101021b, versionName: 0x0101021c, targetSdkVersion: 0x01010270, testOnly: 0x01010272,
+  exported: 0x01010010, maxSdkVersion: 0x01010271, isSplitRequired: 0x01010591, requiredSplitTypes: 0x0101064e,
 };
-type Node = { tag: string; attributes?: Record<string, string | number | boolean | { ref: number }>; children?: Node[] };
+type Attribute = string | number | boolean | { ref: number } | { raw: string; value: number };
+export type Node = { tag: string; attributes?: Record<string, Attribute>; children?: Node[] };
 
 /** blankNames leaves out the attribute names, as resource shrinkers do. */
 export function xml(root: Node, { blankNames = false, utf8 = false } = {}): Buffer {
@@ -26,8 +28,9 @@ export function xml(root: Node, { blankNames = false, utf8 = false } = {}): Buff
   const chunk = (type: number, header: Buffer, rest: Buffer) => Buffer.concat([u16(type), u16(8 + header.length), u32(8 + header.length + rest.length), header, rest]);
   const walk = ({ tag, attributes = {}, children = [] }: Node) => {
     const list = Object.entries(attributes).map(([name, v]) => {
-      const [type, data] = typeof v === "string" ? [3, index(v)] : typeof v === "boolean" ? [0x12, v ? 0xffffffff : 0] : typeof v === "number" ? [0x10, v] : [1, v.ref];
-      return Buffer.concat([u32(0xffffffff), u32(name in IDS ? known.indexOf(name) : index(name)), u32(typeof v === "string" ? data : 0xffffffff), u16(8), Buffer.from([0, type]), u32(data)]);
+      const [type, data] = typeof v === "string" ? [3, index(v)] : typeof v === "boolean" ? [0x12, v ? 0xffffffff : 0] : typeof v === "number" ? [0x10, v] : "raw" in v ? [0x10, v.value] : [1, v.ref];
+      const raw = typeof v === "string" ? data : typeof v === "object" && "raw" in v ? index(v.raw) : 0xffffffff;
+      return Buffer.concat([u32(0xffffffff), u32(name in IDS ? known.indexOf(name) : index(name)), u32(raw), u16(8), Buffer.from([0, type]), u32(data)]);
     });
     const line = Buffer.concat([u32(1), u32(0xffffffff)]);
     body.push(chunk(0x0102, line, Buffer.concat([u32(0xffffffff), u32(index(tag)), u16(20), u16(20), u16(list.length), u16(0), u16(0), u16(0), ...list])));
@@ -43,20 +46,27 @@ export function xml(root: Node, { blankNames = false, utf8 = false } = {}): Buff
   return chunk(3, Buffer.alloc(0), Buffer.concat([pool, chunk(0x0180, Buffer.alloc(0), Buffer.concat(Object.values(IDS).map(u32))), ...body]));
 }
 
-type App = { target?: number | string; min?: number; permissions?: string[]; services?: string[]; receivers?: string[]; application?: Node["attributes"]; package?: string; versionCode?: number };
-export const manifest = ({ target = 36, min = 26, permissions = [], services = [], receivers = [], application, package: name = "org.example.app", versionCode = 7 }: App = {}, options = {}) =>
+type App = {
+  target?: Attribute; min?: number; permissions?: string[]; services?: string[]; receivers?: string[];
+  root?: Node["attributes"]; application?: Node["attributes"];
+  /** More elements, in <manifest> and in <application>. */
+  inManifest?: Node[]; inApplication?: Node[];
+};
+export const manifest = ({ target = 36, min = 26, permissions = [], services = [], receivers = [], root, application, inManifest = [], inApplication = [] }: App = {}, options = {}) =>
   xml({
     tag: "manifest",
-    attributes: { package: name, versionCode, versionName: "1.2" },
+    attributes: { package: "org.example.app", versionCode: 7, versionName: "1.2", ...root },
     children: [
       { tag: "uses-sdk", attributes: { minSdkVersion: min, targetSdkVersion: target } },
       ...permissions.map((p) => ({ tag: "uses-permission", attributes: { name: `android.permission.${p}` } })),
+      ...inManifest,
       {
         tag: "application",
         attributes: application ?? {},
         children: [
           ...services.map((p) => ({ tag: "service", attributes: { name: "org.example.Service", permission: `android.permission.${p}` } })),
           ...receivers.map((p) => ({ tag: "receiver", attributes: { name: "org.example.Receiver", permission: `android.permission.${p}` } })),
+          ...inApplication,
         ],
       },
     ],
@@ -78,20 +88,23 @@ export function zip(files: File[]): Buffer {
   return Buffer.concat([...local, directory, u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(directory.length), u32(at), u16(0)]);
 }
 
-export type Key = { key: KeyObject; certificate: X509Certificate; id: number; hash: string };
+export type Key = { key: KeyObject; certificate: X509Certificate; id: number };
+const SHA512 = [0x0102, 0x0104, 0x0202], PSS = [0x0101, 0x0102];
 /** A throwaway key, made by openssl so that no key is kept in the repository. */
 export function makeKey(name: string, kind: "rsa" | "ec" = "rsa"): Key {
   const dir = mkdtempSync(join(tmpdir(), "sideload-check-"));
   try {
     const algorithm = kind === "rsa" ? ["rsa:2048"] : ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"];
     execFileSync("openssl", ["req", "-x509", "-newkey", ...algorithm, "-nodes", "-subj", `/CN=${name}`, "-days", "2", "-keyout", join(dir, "k"), "-out", join(dir, "c")], { stdio: "pipe" });
-    return { key: createPrivateKey(readFileSync(join(dir, "k"))), certificate: new X509Certificate(readFileSync(join(dir, "c"))), id: kind === "rsa" ? 0x0103 : 0x0201, hash: "sha256" };
+    return { key: createPrivateKey(readFileSync(join(dir, "k"))), certificate: new X509Certificate(readFileSync(join(dir, "c"))), id: kind === "rsa" ? 0x0103 : 0x0201 };
   } finally {
     rmSync(dir, { recursive: true });
   }
 }
 
-export function signApk(apk: Buffer, { key, certificate, id, hash }: Key, scheme: "v2" | "v3" = "v2"): Buffer {
+export function signApk(apk: Buffer, { key, certificate, id }: Key, scheme: "v2" | "v3" = "v2", outerMinSdk = 28): Buffer {
+  const hash = SHA512.includes(id) ? "sha512" : "sha256";
+  const signKey = PSS.includes(id) ? { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST } : key;
   const end = apk.length - 22;
   const directory = apk.readUInt32LE(end + 16);
   const chunks: Buffer[] = [];
@@ -101,9 +114,9 @@ export function signApk(apk: Buffer, { key, certificate, id, hash }: Key, scheme
       chunks.push(createHash(hash).update(Buffer.concat([Buffer.from([0xa5]), u32(c.length), c])).digest());
     }
   const digest = createHash(hash).update(Buffer.concat([Buffer.from([0x5a]), u32(chunks.length), ...chunks])).digest();
-  const sdks = scheme === "v3" ? Buffer.concat([u32(28), u32(0x7fffffff)]) : Buffer.alloc(0);
-  const signed = Buffer.concat([sized(sized(u32(id), sized(digest))), sized(sized(certificate.raw)), sdks, sized()]);
-  const signer = sized(sized(signed), sdks, sized(sized(u32(id), sized(sign(hash, signed, key)))), sized(createPublicKey(key).export({ type: "spki", format: "der" })));
+  const sdks = (min: number) => (scheme === "v3" ? Buffer.concat([u32(min), u32(0x7fffffff)]) : Buffer.alloc(0));
+  const signed = Buffer.concat([sized(sized(u32(id), sized(digest))), sized(sized(certificate.raw)), sdks(28), sized()]);
+  const signer = sized(sized(signed), sdks(outerMinSdk), sized(sized(u32(id), sized(sign(hash, signed, signKey)))), sized(createPublicKey(key).export({ type: "spki", format: "der" })));
   const value = sized(signer);
   const pair = Buffer.concat([u64(4 + value.length), u32(scheme === "v2" ? 0x7109871a : 0xf05368c0), value]);
   const size = u64(pair.length + 24);

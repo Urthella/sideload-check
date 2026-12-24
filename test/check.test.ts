@@ -60,31 +60,87 @@ test("resources.arsc has to be stored and aligned from API 30", () => {
   const table = (file: Partial<File>, target = 36) => ids(apk({ target }, { files: [{ name: "resources.arsc", data: Buffer.alloc(64), ...file }] }), "block");
   for (const pad of [0, 1, 2, 3]) assert.deepEqual(table({ compress: true, pad }), ["resources"], "compressed, aligned or not");
   assert.deepEqual(table({ compress: true }, 29), []);
-  assert.equal([0, 1, 2, 3].filter((pad) => table({ pad }).length === 0).length, 1, "one of four paddings is aligned");
+  const data = Buffer.from("the resource table");
+  for (const pad of [0, 1, 2, 3]) {
+    const aligned = apk({}, { files: [{ name: "resources.arsc", data, pad }] }).indexOf(data) % 4 === 0;
+    assert.deepEqual(table({ data, pad }), aligned ? [] : ["resources"]);
+  }
 });
 
+const ec = makeKey("Example", "ec");
 for (const scheme of ["v2", "v3"] as const)
-  for (const kind of ["rsa", "ec"] as const)
-    test(`${scheme} with ${kind}: holds, and any changed byte breaks it`, () => {
-      const key = makeKey("Example", kind);
-      const good = apk({}, { key, scheme, files: [{ name: "big", data: Buffer.alloc(2_500_000, 7) }] });
+  for (const [name, key] of Object.entries({ RSA: release, "RSA SHA-512": { ...release, id: 0x0104 }, "RSA-PSS": { ...release, id: 0x0101 }, "RSA-PSS SHA-512": { ...release, id: 0x0102 }, ECDSA: ec }))
+    test(`${scheme} with ${name}: holds, and a change anywhere outside it breaks it`, () => {
+      const good = apk({ min: 28 }, { key, scheme, files: [{ name: "big", data: Buffer.alloc(2_500_000, 7) }] });
       const { signature, findings } = check(good);
       assert.deepEqual(findings, []);
-      assert.deepEqual(signature, { schemes: [scheme], certificates: [{ subject: "CN=Example", sha256: key.certificate.fingerprint256 }], unread: [] });
+      assert.deepEqual(signature, { schemes: [scheme], certificates: [{ subject: "CN=Example", sha256: key.certificate.fingerprint256 }], unchecked: [] });
 
-      const changed = Buffer.from(good);
-      changed[2_000_000]! ^= 1;
-      assert.match(check(changed).signature.problem!, /changed after it was signed/);
+      for (const at of [10, 2_000_000, good.length - 22 - 20]) {
+        const changed = Buffer.from(good); // a time stamp in the first header, a file, a name in the directory
+        changed[at]! ^= 1;
+        assert.match(check(changed).signature.problem!, /changed after it was signed/, String(at));
+      }
     });
+
+test("v3 has to name the same Android versions inside and outside its signed part", () => {
+  const unsigned = zip([{ name: "AndroidManifest.xml", data: manifest({ min: 28 }) }]);
+  assert.deepEqual(check(signApk(unsigned, release, "v3")).findings, []);
+  assert.match(check(signApk(unsigned, release, "v3", 99)).signature.problem!, /other Android versions/);
+});
+
+test("a v1 signature that says a newer one was removed does not hold", () => {
+  const list = (text: string) => ["META-INF/MANIFEST.MF", "META-INF/CERT.SF", "META-INF/CERT.RSA"].map((name) => ({ name, data: Buffer.from(text) }));
+  const report = (text: string) => check(apk({ target: 29 }, { key: null, files: list(text) }));
+  assert.match(report("Signature-Version: 1.0\r\nX-Android-APK-Signed: 2, 3\r\n").signature.problem!, /zipalign/);
+  assert.match(report("X-Android-APK-Signed: 2\r\n").signature.problem!, /zipalign/);
+  const plain = report("Signature-Version: 1.0\r\n");
+  assert.equal(plain.signature.problem, undefined);
+  assert.match(plain.unchecked.join(), /v1 signature/);
+});
+
+test("a signature that older phones in the app's range cannot read warns", () => {
+  assert.deepEqual(ids(apk({ min: 23 })), ["old-phones"]);
+  assert.deepEqual(ids(apk({ min: 24 })), []);
+  assert.deepEqual(ids(apk({ min: 27 }, { scheme: "v3" })), ["old-phones"]);
+  assert.deepEqual(ids(apk({ min: 28 }, { scheme: "v3" })), []);
+});
+
+test("a part of a split app blocks", () => {
+  for (const [name, value] of [["split", "config.arm64_v8a"], ["isSplitRequired", true], ["requiredSplitTypes", "base__abi"]] as const) assert.deepEqual(ids(apk({ root: { [name]: value } })), ["split"], name);
+  assert.deepEqual(ids(apk({ root: { isSplitRequired: false } })), []);
+});
+
+test("an intent filter needs android:exported from API 31", () => {
+  const app = (tag: string, attributes = {}, target = 31) => ids(apk({ target, inApplication: [{ tag, attributes: { name: "C", ...attributes }, children: [{ tag: "intent-filter" }] }] }), "block");
+  for (const tag of ["activity", "activity-alias", "service", "receiver"]) assert.deepEqual(app(tag), ["exported"], tag);
+  assert.deepEqual(app("activity", { exported: false }), []);
+  assert.deepEqual(app("activity", {}, 30), []);
+  assert.deepEqual(ids(apk({ inApplication: [{ tag: "service", attributes: { name: "C" } }] })), []);
+});
+
+test("a permission that ends before Android 13 needs no restricted setting there", () => {
+  const until = (maxSdkVersion: number) => ids(apk({ inManifest: [{ tag: "uses-permission", attributes: { name: "android.permission.SYSTEM_ALERT_WINDOW", maxSdkVersion } }] }));
+  assert.deepEqual(until(32), []);
+  assert.deepEqual(until(33), ["restricted-settings"]);
+});
+
+test("values kept in resources are listed as not checked", () => {
+  const { unchecked, findings } = check(apk({ application: { debuggable: { ref: 0x7f010001 } }, inApplication: [{ tag: "service", attributes: { name: "S", permission: { ref: 0x7f010002 } } }] }));
+  assert.deepEqual(findings, []);
+  assert.match(unchecked.join("\n"), /debuggable is @0x7f010001[^]*permission of S is @0x7f010002/);
+});
 
 test("a signature from another key does not hold", () => {
   const other = makeKey("Other");
   assert.match(check(apk({}, { key: { ...release, key: other.key } })).signature.problem!, /belongs to another key/);
 });
 
-test("an unknown algorithm is reported as unread, not as broken", () => {
-  const { signature, findings } = check(apk({}, { key: { ...release, id: 0x0421 } }));
-  assert.deepEqual([signature.unread, signature.problem, findings], [["v2"], undefined, []]);
+test("an fs-verity signature is reported as not checked, and an unknown one as refused", () => {
+  const { unchecked, findings } = check(apk({}, { key: { ...release, id: 0x0421 } }));
+  assert.deepEqual(findings, []);
+  assert.match(unchecked.join(), /fs-verity/);
+  assert.match(check(apk({}, { key: { ...release, id: 0x9999 } })).signature.problem!, /no algorithm Android knows/);
 });
 
 test("a damaged signature does not hold", () => {
