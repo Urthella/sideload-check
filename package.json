@@ -1,0 +1,19 @@
+{
+  "name": "sideload-check",
+  "version": "0.1.0",
+  "description": "Tells you, before you release an APK, whether Play Protect or Android will stop people who download it from installing it",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
+  }
+}
