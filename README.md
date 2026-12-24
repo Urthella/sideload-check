@@ -39,6 +39,18 @@ node src/cli.ts --json app.apk
 
 Exit codes: 0 nothing blocks (there may be warnings), 1 something blocks, 2 the file could not be read as an APK.
 
+As a GitHub Action, after the step that signs the APK:
+
+```yaml
+- uses: Urthella/sideload-check@main
+  with:
+    apk: app/build/outputs/apk/release/app-release.apk
+```
+
+The job fails when something blocks, and the report is added to the job summary. If your app needs one of the
+four permissions, add `continue-on-error: true` to the step to keep the report without failing the release.
+The action installs Node 24 with `actions/setup-node`, which stays on the PATH for the rest of the job.
+
 The APK never leaves your computer, and the tool makes no network requests.
 
 ## What it checks
