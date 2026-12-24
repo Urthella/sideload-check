@@ -1,5 +1,5 @@
 name: sideload-check
-description: Fails when Play Protect or Android will stop people who download your APK from installing it
+description: Fails when Play Protect or Android is likely to stop people who download your APK from installing it
 branding:
   icon: smartphone
   color: green

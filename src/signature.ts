@@ -1,5 +1,5 @@
 import { constants, createHash, createPublicKey, verify, X509Certificate, type KeyObject } from "node:crypto";
-import type { Zip } from "./zip.ts";
+import { unpack, type Zip } from "./zip.ts";
 
 // https://source.android.com/docs/security/features/apksigning/v2 and /v3
 const SCHEMES = { v2: 0x7109871a, v3: 0xf05368c0, "v3.1": 0x1b93ad61 } as const;
@@ -12,26 +12,24 @@ const ALGORITHMS: Record<number, Algorithm> = {
   0x0201: { hash: "sha256" }, 0x0202: { hash: "sha512" }, // ECDSA
   0x0301: { hash: "sha256" }, // DSA
 };
+const VERITY = [0x0421, 0x0423, 0x0425]; // valid on Android, but over a digest tree this tool does not build
 
 export type Certificate = { subject: string; sha256: string };
 export type Signature = {
   schemes: ("v1" | Scheme)[];
   /** Of the newest scheme that every Android version since 9 reads. Empty when the APK only has v1. */
   certificates: Certificate[];
-  /** Why the signature does not hold, if it does not. */
+  /** Why Android refuses the signature, if it does. */
   problem?: string;
-  /** Schemes whose algorithms this tool does not know, so it cannot say whether they hold. */
-  unread: Scheme[];
+  unchecked: string[];
 };
 
 export function readSignature(zip: Zip): Signature {
-  const names = [...zip.entries.keys()];
-  const schemes: Signature["schemes"] = [];
-  // shortcut: v1 is only seen, not verified; it matters on Android 6 and older
-  if (names.includes("META-INF/MANIFEST.MF") && names.some((n) => /^META-INF\/[^/]+\.(RSA|DSA|EC)$/i.test(n))) schemes.push("v1");
+  const signature: Signature = { schemes: [], certificates: [], unchecked: [] };
+  const { schemes, unchecked } = signature;
+  const metaInf = [...zip.entries.values()].filter((e) => /^META-INF\/[^/]+\.(SF|RSA|DSA|EC)$/i.test(e.name));
+  if (zip.entries.has("META-INF/MANIFEST.MF") && metaInf.some((e) => !/SF$/i.test(e.name))) schemes.push("v1");
 
-  let certificates: Certificate[] = [];
-  const unread: Scheme[] = [];
   try {
     const block = findBlock(zip);
     for (const scheme of ["v2", "v3", "v3.1"] as const) {
@@ -39,13 +37,21 @@ export function readSignature(zip: Zip): Signature {
       if (!value) continue;
       schemes.push(scheme);
       const found = checkSigners(scheme, value, zip, block!.start);
-      if (!found) unread.push(scheme);
-      else if (scheme !== "v3.1") certificates = found;
+      if (!found) unchecked.push(`the ${scheme} signature is of the fs-verity kind, which this tool does not verify`);
+      else if (scheme !== "v3.1") signature.certificates = found;
     }
   } catch (e) {
-    return { schemes, certificates, unread, problem: (e as Error).message };
+    signature.problem = (e as Error).message;
   }
-  return { schemes, certificates, unread };
+
+  if (schemes.length === 1 && schemes[0] === "v1") {
+    // shortcut: v1 is not verified; do it when people still release APKs that have nothing newer
+    unchecked.push("the v1 signature, the only one this APK has, is not verified");
+    const lists = metaInf.filter((e) => /SF$/i.test(e.name)).map((e) => unpack(zip, e).toString("latin1"));
+    if (lists.some((list) => /^X-Android-APK-Signed:.*[23]/m.test(list)))
+      signature.problem = "the v1 signature says there is a v2 or v3 signature too, and it is gone, as when zipalign runs after signing";
+  }
+  return signature;
 }
 
 function findBlock({ bytes, directory }: Zip): { start: number; values: Map<number, Buffer> } | undefined {
@@ -64,24 +70,31 @@ function findBlock({ bytes, directory }: Zip): { start: number; values: Map<numb
 }
 
 function checkSigners(scheme: Scheme, value: Buffer, zip: Zip, blockStart: number): Certificate[] | undefined {
-  const signers = new Reader(value).sized().items();
+  const signers = new FieldReader(value).sized().items();
   if (!signers.length) throw Error(`the ${scheme} signature has no signer`);
+  const contentDigests: Partial<Record<Algorithm["hash"], Buffer>> = {};
   const found = signers.map((signer) => {
     const signed = signer.sized();
-    if (scheme !== "v2") signer.skip(8); // the Android versions this signer is for
+    const versions = scheme === "v2" ? undefined : [signer.u32(), signer.u32()];
     const signatures = signer.sized().items().map((s) => ({ id: s.u32(), bytes: s.sized().rest() }));
     const key = createPublicKey({ key: signer.sized().rest(), format: "der", type: "spki" });
 
     const signedBytes = signed.rest();
     const digests = new Map(signed.sized().items().map((d) => [d.u32(), d.sized().rest()] as const));
     const certificates = signed.sized().items().map((c) => new X509Certificate(c.rest()));
+    if (versions && (signed.u32() !== versions[0] || signed.u32() !== versions[1])) throw Error(`the ${scheme} signature names other Android versions than its signed part`);
+    if (signatures.map((s) => s.id).join() !== [...digests.keys()].join()) throw Error(`the ${scheme} signature and its digests use different algorithms`);
 
     const known = signatures.filter((s) => ALGORITHMS[s.id]);
-    if (!known.length) return;
+    if (!known.length) {
+      if (signatures.some((s) => VERITY.includes(s.id))) return;
+      throw Error(`the ${scheme} signature uses no algorithm Android knows`);
+    }
     for (const { id, bytes } of known) {
       if (!verified(ALGORITHMS[id]!, signedBytes, key, bytes)) throw Error(`the ${scheme} signature does not match its key`);
-      const digest = digests.get(id);
-      if (!digest?.equals(contentDigest(zip, blockStart, ALGORITHMS[id]!.hash))) throw Error(`the file was changed after it was signed (${scheme})`);
+      const { hash } = ALGORITHMS[id]!;
+      contentDigests[hash] ??= contentDigest(zip, blockStart, hash);
+      if (!digests.get(id)?.equals(contentDigests[hash])) throw Error(`the file was changed after it was signed (${scheme})`);
     }
     const own = certificates[0];
     if (!own?.publicKey.equals(key)) throw Error(`the ${scheme} certificate belongs to another key`);
@@ -95,7 +108,6 @@ function verified({ hash, pss }: Algorithm, data: Buffer, key: KeyObject, signat
   return verify(hash, data, options, signature);
 }
 
-/** The digest of the whole file except the signing block, taken over 1 MB chunks. */
 function contentDigest({ bytes, directory, end }: Zip, blockStart: number, hash: Algorithm["hash"]): Buffer {
   const tail = Buffer.from(bytes.subarray(end));
   tail.writeUInt32LE(blockStart, 16); // signed as if the block were not there
@@ -114,8 +126,7 @@ const u32 = (n: number) => {
   return b;
 };
 
-/** Reads the length-prefixed fields the signature schemes are made of. */
-class Reader {
+class FieldReader {
   private at = 0;
   private readonly bytes: Buffer;
   constructor(bytes: Buffer) {
@@ -132,10 +143,10 @@ class Reader {
   sized() {
     const length = this.u32();
     this.skip(length);
-    return new Reader(this.bytes.subarray(this.at - length, this.at));
+    return new FieldReader(this.bytes.subarray(this.at - length, this.at));
   }
   items() {
-    const all: Reader[] = [];
+    const all: FieldReader[] = [];
     while (this.at < this.bytes.length) all.push(this.sized());
     return all;
   }
